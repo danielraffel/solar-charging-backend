@@ -169,7 +169,7 @@ class MQTTClient:
             if topic.endswith("/inputbank1"):
                 payload = json.loads(msg.payload.decode())
 
-                if "Serialnumber" in payload and "payload" in payload:
+                if self._has_readings(payload):
                     data = payload["payload"]
 
                     # Extract SOC
@@ -198,7 +198,7 @@ class MQTTClient:
             elif topic.endswith("/holdbank1"):
                 payload = json.loads(msg.payload.decode())
 
-                if "Serialnumber" in payload and "payload" in payload:
+                if self._has_readings(payload):
                     data = payload["payload"]
 
                     # ACCharge: 0=disabled, 1=enabled
@@ -210,7 +210,7 @@ class MQTTClient:
             elif topic.endswith("/holdbank2"):
                 payload = json.loads(msg.payload.decode())
 
-                if "Serialnumber" in payload and "payload" in payload:
+                if self._has_readings(payload):
                     data = payload["payload"]
 
                     # ACChgMode: 0=Time, 1=VOLT, 2=SOC, 3=Time+VOLT, 4=Time+SOC
@@ -258,6 +258,30 @@ class MQTTClient:
         except Exception as e:
             logger.error(f"Error parsing MQTT message from {topic}: {e}")
 
+    @staticmethod
+    def _has_readings(message: Any) -> bool:
+        """True for a dongle data message: an object carrying a "payload" of readings.
+
+        The serial number key is not checked. Dongle firmware has sent it as
+        both "Serialnumber" and "serialnumber" (inputbank1 changed case), and
+        requiring one spelling silently dropped every battery level update.
+        """
+        return isinstance(message, dict) and isinstance(message.get("payload"), dict)
+
+    @staticmethod
+    def _response_confirms(response: Optional[Dict[str, Any]]) -> bool:
+        """True when a /response message says the setting was applied.
+
+        Older dongle firmware replies {"success": true, ...}; newer firmware
+        replies {"status": "success", ...}. Accept both.
+        """
+        if not isinstance(response, dict):
+            return False
+        if response.get("success") is True:
+            return True
+        status = response.get("status")
+        return isinstance(status, str) and status.strip().lower() == "success"
+
     def _publish_and_wait(self, key: str, value: str, timeout: float = RESPONSE_TIMEOUT_SECONDS) -> bool:
         """
         Publish a single setting and wait for response confirmation.
@@ -304,7 +328,7 @@ class MQTTClient:
 
             if response_received:
                 # Check response indicates success
-                if self._last_response and self._last_response.get("success") == True:
+                if self._response_confirms(self._last_response):
                     logger.info(f"✅ {key}={value} confirmed by dongle")
                     return True
                 else:

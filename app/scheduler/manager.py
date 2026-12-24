@@ -186,6 +186,9 @@ class ChargingScheduleManager:
             logger.error("Failed to start charging")
             return
 
+        # Tell the app, so its Live Activity moves from waiting to charging
+        await self._send_charging_started_notification(schedule.target_soc, current_soc)
+
         # Start monitoring SOC
         self.monitoring_task = asyncio.create_task(self._monitor_charging(schedule))
 
@@ -277,11 +280,27 @@ class ChargingScheduleManager:
         end_hour = (hour + hours_offset) % 24
         return f"{end_hour:02d}:{minute:02d}"
 
-    async def _stop_charging(self):
-        """Stop charging by disabling AC charge."""
+    async def _stop_charging(self, attempts: int = 3) -> bool:
+        """Stop charging by disabling AC charge.
+
+        Returns True once the dongle confirms. The charge is only marked as
+        stopped when it really is, so a lost command is retried rather than
+        leaving the battery charging with nothing watching it.
+        """
         try:
             logger.info("Stopping charging...")
-            self.mqtt.publish_ac_charge_disable()
+            confirmed = False
+            for attempt in range(1, attempts + 1):
+                if self.mqtt.publish_ac_charge_disable():
+                    confirmed = True
+                    break
+                logger.warning(f"Stop command not confirmed (attempt {attempt}/{attempts})")
+                await asyncio.sleep(2)
+
+            if not confirmed:
+                logger.error("Could not confirm that charging stopped")
+                return False
+
             self.is_charging = False
             self.charge_started_at = None
 
@@ -290,9 +309,11 @@ class ChargingScheduleManager:
                 self.scheduler.remove_job("safety_cutoff")
 
             logger.info("Charging stopped successfully")
+            return True
 
         except Exception as e:
             logger.error(f"Error stopping charge: {e}")
+            return False
 
     async def _monitor_charging(self, schedule: ScheduleData):
         """Monitor SOC and stop when target reached."""
@@ -309,7 +330,9 @@ class ChargingScheduleManager:
 
                 if current_soc >= schedule.target_soc:
                     logger.info(f"Target SOC reached ({current_soc}% >= {schedule.target_soc}%)")
-                    await self._stop_charging()
+                    if not await self._stop_charging():
+                        # Still charging: try again on the next check.
+                        continue
 
                     # Send push notification to iOS app
                     await self._send_charge_complete_notification(
@@ -340,7 +363,15 @@ class ChargingScheduleManager:
     async def _safety_cutoff(self):
         """Safety cutoff - stop charging after maximum duration."""
         logger.warning(f"Safety cutoff triggered after {self.config.safety_cutoff_hours} hours")
-        await self._stop_charging()
+        if not await self._stop_charging(attempts=5):
+            # Try again shortly rather than giving up with the charger on.
+            self.scheduler.add_job(
+                self._safety_cutoff,
+                trigger=DateTrigger(run_date=datetime.now() + timedelta(minutes=2)),
+                id="safety_cutoff",
+                replace_existing=True
+            )
+            return
 
         # Handle completion based on mode
         if self.current_schedule:
@@ -382,6 +413,17 @@ class ChargingScheduleManager:
         # Clear current schedule
         self.current_schedule = None
         logger.info("One-time schedule cleared - ready for new schedule")
+
+    async def _send_charging_started_notification(self, target_soc: int, current_soc: Optional[int]):
+        """Tell the iOS app a scheduled charge has started."""
+        if self._apns_service is None:
+            return
+        try:
+            sent_count = await self._apns_service.send_charging_started(target_soc, current_soc)
+            if sent_count > 0:
+                logger.info(f"Sent charging started notification to {sent_count} device(s)")
+        except Exception as e:
+            logger.error(f"Failed to send charging started notification: {e}")
 
     async def _send_charge_complete_notification(self, target_soc: int, final_soc: int):
         """Send push notification to iOS app that charging is complete.
