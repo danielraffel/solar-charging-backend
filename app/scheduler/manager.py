@@ -56,6 +56,8 @@ class ChargingScheduleManager:
     START_RETRY_DELAY = timedelta(seconds=60)
     # Pause between settings.
     PUBLISH_GAP = 0.5
+    # How long to wait for a reply to ACChgMode, which some firmware lacks.
+    MODE_REPLY_TIMEOUT = 5
 
     # A stop is sent up to STOP_ATTEMPTS times in a row. If none is confirmed
     # it is tried again every STOP_RETRY_DELAY seconds; after
@@ -90,6 +92,8 @@ class ChargingScheduleManager:
         self._run_due = False
         # When the next run is booked for (while waiting).
         self._next_run: Optional[datetime] = None
+        # The dongle did not answer ACChgMode, so it is not sent again.
+        self._mode_setting_unanswered = False
         # The target changed and the inverter has not been told yet.
         self._limit_dirty = False
         self._limit_attempts = 0
@@ -392,12 +396,20 @@ class ChargingScheduleManager:
             self._retry_limit_at = None
             return self.mqtt.publish_soc_limit(self.plan.target_soc)
 
+        # The time window and the switch itself are what make it charge, so
+        # those must be confirmed. The mode and the limit only make the
+        # inverter stop at the target by itself, as a backstop: this server
+        # watches the battery and stops the charge either way. Some dongle
+        # firmware has no ACChgMode setting and never answers it (seen
+        # 2026-12-24), and that must not keep a charge from starting.
         steps = [
             ("time window", lambda: self.mqtt.publish_time_settings(window_start, window_end)),
-            ("ACChgMode", lambda: self.mqtt.publish_ac_charge_mode(4)),
             ("SOC limit", send_limit),
             ("AC charging on", self.mqtt.publish_ac_charge_enable),
         ]
+        if not self._mode_setting_unanswered:
+            steps.insert(1, ("ACChgMode", lambda: self.mqtt.publish_ac_charge_mode(4, timeout=self.MODE_REPLY_TIMEOUT)))
+        optional = {"ACChgMode", "SOC limit"}
 
         logger.info(f"Starting charge: window {window_start} → {window_end}, target {target}%")
         self._busy = "starting"
@@ -425,8 +437,13 @@ class ChargingScheduleManager:
                     if is_enable:
                         self._enable_in_flight = False
                 if not confirmed:
-                    failed_at = name
-                    break
+                    if name in optional:
+                        logger.warning(f"Dongle did not confirm {name}; carrying on (the battery level is watched here)")
+                        if name == "ACChgMode":
+                            self._mode_setting_unanswered = True    # not asked again
+                    else:
+                        failed_at = name
+                        break
                 await asyncio.sleep(self.PUBLISH_GAP)
 
             if failed_at is None:

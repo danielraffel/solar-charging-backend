@@ -272,7 +272,7 @@ class TestACChargingMethods:
         result = mqtt_client.publish_ac_charge_mode(4)
 
         assert result is True
-        mqtt_client._publish_and_wait.assert_called_once_with("ACChgMode", "4")
+        mqtt_client._publish_and_wait.assert_called_once_with("ACChgMode", "4", timeout=15.0)
 
 
 class TestProtocolConstants:

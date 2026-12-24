@@ -98,7 +98,7 @@ class FakeInverter:
     def publish_time_settings(self, start, end):
         return self._send("window", f"{start}-{end}")
 
-    def publish_ac_charge_mode(self, mode=4):
+    def publish_ac_charge_mode(self, mode=4, timeout=15):
         return self._send("ACChgMode", str(mode))
 
     def publish_soc_limit(self, target):
@@ -793,7 +793,7 @@ class TestTheRunItself:
 
     def test_a_start_the_inverter_ignores_is_retried_then_given_up(self, rig):
         manager, inverter = rig
-        inverter.refuse = {"ACChgMode"}
+        inverter.refuse = {"window"}
         manager.START_RETRY_DELAY = timedelta(seconds=0.2)
 
         async def run():
@@ -807,8 +807,27 @@ class TestTheRunItself:
             assert state.phase == "off" and "did not start" in state.problem
 
         asyncio.run(run())
-        assert keys(inverter).count("ACChgMode") == 3
+        assert keys(inverter).count("window") == 3
         assert ("ACCharge", "1") not in inverter.sent
+
+    def test_a_dongle_with_no_charge_mode_setting_still_charges(self, rig):
+        """2026-12-24: the dongle never answers ACChgMode, and no charge could start."""
+        manager, inverter = rig
+        inverter.refuse = {"ACChgMode", "ACChgSOCLimit"}
+
+        async def run():
+            change(manager, charge_mode="percentage", enabled=True, target_soc=70)
+            await until(lambda: manager.state().phase == "charging")
+            assert manager.state().problem is None
+            inverter.current_soc = 70
+            await until(lambda: manager.state().phase == "off")     # stopped from here
+            inverter.current_soc = 50
+            inverter.sent.clear()
+            change(manager, enabled=True)
+            await until(lambda: manager.state().phase == "charging")
+            assert "ACChgMode" not in keys(inverter), "not asked a second time"
+
+        asyncio.run(run())
 
     def test_a_retry_that_works_clears_the_problem(self, rig):
         manager, inverter = rig

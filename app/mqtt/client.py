@@ -471,7 +471,7 @@ class MQTTClient:
             "data_available": self.inverter_ac_charge_enabled is not None  # True if we've received holdbank data
         }
 
-    def publish_ac_charge_mode(self, mode: int = 4) -> bool:
+    def publish_ac_charge_mode(self, mode: int = 4, timeout: float = RESPONSE_TIMEOUT_SECONDS) -> bool:
         """Publish ACChgMode setting with response confirmation.
 
         Mode values:
@@ -492,4 +492,4 @@ class MQTTClient:
         }
         mode_name = mode_names.get(mode, "Unknown")
         logger.info(f"Publishing ACChgMode={mode} ({mode_name})")
-        return self._publish_and_wait("ACChgMode", str(mode))
+        return self._publish_and_wait("ACChgMode", str(mode), timeout=timeout)
