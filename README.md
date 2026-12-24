@@ -156,6 +156,36 @@ Response:
 }
 ```
 
+### The charge plan (what the app uses)
+
+The server keeps one record of the AC charging settings, so every device
+shows the same thing, and it alone tells the inverter what to do for a
+percentage charge.
+
+```
+GET /api/charging/state
+```
+Returns the plan (`enabled`, `charge_mode`, `target_soc`, `start_time`,
+`repeat`, `revision`) and what is happening now (`phase`: off, waiting,
+starting, charging, stopping; `next_run`; `problem`; `outcome`; the
+inverter's own settings).
+
+```
+PATCH /api/charging/state
+{"target_soc": 80}
+```
+Send only the fields being changed. `start_time` is `HH:MM` or `"now"`.
+Switching on without a start time starts now. A new target or once/daily
+setting is applied to a running charge without stopping it. The reply
+comes back at once; work on the inverter follows and shows as `phase`.
+
+Inside, a change only records what is wanted. One worker task
+(`app/scheduler/manager.py`) is the only code that publishes to the dongle,
+and it checks what is wanted between every setting, so quick changes from
+several devices cannot overlap or leave the inverter half set up.
+
+The endpoints below still work and go through the same plan.
+
 ### Create/Update Schedule
 
 ```bash

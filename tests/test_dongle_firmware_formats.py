@@ -11,6 +11,7 @@ are pinned here.
 import asyncio
 import json
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -19,7 +20,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from app.models import ChargingConfig, MQTTConfig, ScheduleData
+from app.models import ChargePlanChanges, ChargingConfig, MQTTConfig
 from app.mqtt.client import MQTTClient
 from app.scheduler.manager import ChargingScheduleManager
 
@@ -94,11 +95,20 @@ def make_manager(client):
     manager = ChargingScheduleManager(client, ChargingConfig(soc_check_interval=0, safety_cutoff_hours=8))
     manager.scheduler = MagicMock()
     manager.scheduler.get_job.return_value = None
+    manager.PUBLISH_GAP = 0
+    manager.STOP_ATTEMPT_GAP = 0
     return manager
 
 
-def once(target):
-    return ScheduleData(target_soc=target, start_time="03:30", mode="once", enabled=True, created_at=datetime.now())
+async def until(condition, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        await asyncio.sleep(0.005)
+
+
+def switch_on(manager, target):
+    return manager.change_plan(ChargePlanChanges(charge_mode="percentage", enabled=True, target_soc=target, repeat="once"))
 
 
 class TestChargeOnceEndsAtTarget:
@@ -119,55 +129,48 @@ class TestChargeOnceEndsAtTarget:
         apns.send_charging_started = AsyncMock(return_value=1)
         apns.send_charge_complete = AsyncMock(return_value=1)
         manager._apns_service = apns
-        schedule = once(50)
-        manager.current_schedule = schedule
 
         async def run():
-            await manager._execute_charge(schedule)
-            assert manager.is_charging is True
+            switch_on(manager, 50)
+            await until(lambda: manager.is_charging)
             assert ("ACCharge", "1") in sent and ("ACChgSOCLimit", "50") in sent and ("ACChgMode", "4") in sent
             await asyncio.sleep(0.05)
             assert ("ACCharge", "0") not in sent, "must not stop below the target"
             deliver(client, "inputbank1", {"serialnumber": "X", "payload": {"SOC": 50, "Pcharge": 9800, "Pdischarge": 0}})
-            await asyncio.wait_for(manager.monitoring_task, timeout=5)
+            await until(lambda: not manager.is_charging)
+            await asyncio.sleep(0.02)
 
         asyncio.run(run())
         assert sent[-1] == ("ACCharge", "0")
-        assert manager.is_charging is False
-        assert manager.current_schedule is None, "a one-off charge clears itself"
+        assert manager.current_schedule is None and manager.plan.enabled is False, "a one-off charge clears itself"
         apns.send_charging_started.assert_awaited_once_with(50, 13)
-        apns.send_charge_complete.assert_awaited_once()
+        apns.send_charge_complete.assert_awaited_once_with(50, 50)
 
     def test_stop_is_retried_until_the_dongle_confirms(self, client):
         answers = iter([False, False, True])
         client.publish_ac_charge_disable = MagicMock(side_effect=lambda: next(answers))
         manager = make_manager(client)
+        manager.plan.charge_mode = "percentage"
         manager.is_charging = True
 
         async def run():
-            real_sleep = asyncio.sleep
-            asyncio.sleep = AsyncMock()
-            try:
-                return await manager._stop_charging()
-            finally:
-                asyncio.sleep = real_sleep
+            manager._kick()
+            await until(lambda: not manager.is_charging)
 
-        assert asyncio.run(run()) is True
+        asyncio.run(run())
         assert client.publish_ac_charge_disable.call_count == 3
-        assert manager.is_charging is False
 
     def test_unconfirmed_stop_keeps_the_charge_marked_as_running(self, client):
         client.publish_ac_charge_disable = MagicMock(return_value=False)
         manager = make_manager(client)
+        manager.plan.charge_mode = "percentage"
         manager.is_charging = True
 
         async def run():
-            real_sleep = asyncio.sleep
-            asyncio.sleep = AsyncMock()
-            try:
-                return await manager._stop_charging()
-            finally:
-                asyncio.sleep = real_sleep
+            manager._kick()
+            await until(lambda: manager._retry_stop_at is not None)
 
-        assert asyncio.run(run()) is False
-        assert manager.is_charging is True, "so the monitor tries again"
+        asyncio.run(run())
+        assert client.publish_ac_charge_disable.call_count == 3
+        assert manager.is_charging is True, "so it is tried again"
+        assert "not confirmed" in manager.problem

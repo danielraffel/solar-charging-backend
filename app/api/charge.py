@@ -9,8 +9,14 @@ from ..models import (
     ChargeScheduleRequest,
     ChargeScheduleResponse,
     ChargeStatusResponse,
-    ScheduleData
+    ChargePlanChanges,
+    ChargingState,
 )
+
+# The endpoints below this point that older app versions use (schedule,
+# enable, disable) all go through the shared plan, the same as
+# /charging/state. There is one place that decides what the inverter does.
+OLDER_APP = "an older app version"
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -22,29 +28,26 @@ async def create_schedule(request: ChargeScheduleRequest) -> ChargeScheduleRespo
     from ..main import app_state
 
     try:
-        # Create schedule data
-        schedule = ScheduleData(
-            target_soc=request.target_soc,
-            start_time=request.start_time,
-            mode=request.mode,
+        start = request.start_time
+        parsed = request.get_parsed_datetime()
+        if parsed is not None:
+            start = parsed.astimezone().strftime("%H:%M")
+
+        state = app_state.scheduler.change_plan(ChargePlanChanges(
+            charge_mode="percentage",
             enabled=request.enabled,
-            created_at=datetime.now()
-        )
-
-        # Set the schedule
-        app_state.scheduler.set_schedule(schedule)
-
-        # Save to disk
-        app_state.save_schedule(schedule)
-
-        logger.info(f"Schedule created: target={schedule.target_soc}%, start={schedule.start_time}, mode={schedule.mode}")
+            target_soc=request.target_soc,
+            start_time=start,
+            repeat=request.mode,
+            client=OLDER_APP,
+        ))
 
         return ChargeScheduleResponse(
-            target_soc=schedule.target_soc,
-            start_time=schedule.start_time,
-            mode=schedule.mode,
-            enabled=schedule.enabled,
-            next_run=schedule.next_run,
+            target_soc=state.target_soc,
+            start_time=state.start_time,
+            mode=state.repeat,
+            enabled=state.enabled,
+            next_run=state.next_run,
             is_charging=app_state.scheduler.is_charging,
             current_soc=app_state.mqtt.current_soc
         )
@@ -80,8 +83,7 @@ async def cancel_schedule():
     from ..main import app_state
 
     try:
-        app_state.scheduler.cancel_schedule()
-        app_state.clear_schedule()
+        app_state.scheduler.change_plan(ChargePlanChanges(enabled=False, client=OLDER_APP))
 
         logger.info("Schedule cancelled")
 
@@ -183,56 +185,21 @@ async def enable_charging(request: EnableChargingRequest) -> EnableChargingRespo
     try:
         logger.info(f"Enabling AC charging immediately: target={request.target_soc}%")
 
-        # Get current time for immediate start
-        now = datetime.now()
-        start_time = now.strftime("%H:%M")
-
-        # Calculate end time (start + 8 hours safety cutoff)
-        end_hour = (now.hour + 8) % 24
-        end_time = f"{end_hour:02d}:{now.minute:02d}"
-
-        # Publish all settings to dongle
-        mqtt = app_state.mqtt
-
-        # 1. Enable AC charging
-        if not mqtt.publish_ac_charge_enable():
-            raise Exception("Failed to enable AC charging")
-
-        # 2. Set time window
-        if not mqtt.publish_time_settings(start_time, end_time):
-            raise Exception("Failed to set time window")
-
-        # 3. Set ACChgMode=4 (Time+SOC) - critical for SOC-based charging
-        if not mqtt.publish_ac_charge_mode(4):
-            raise Exception("Failed to set AC charge mode")
-
-        # 4. Set SOC limit
-        if not mqtt.publish_soc_limit(request.target_soc):
-            raise Exception("Failed to set SOC limit")
-
-        # Update scheduler state
-        schedule = ScheduleData(
-            target_soc=request.target_soc,
-            start_time=start_time,
-            mode="once",
+        # Returns as soon as the plan is set; the settings go to the inverter
+        # afterwards (see /charging/state for how that is going).
+        app_state.scheduler.change_plan(ChargePlanChanges(
+            charge_mode="percentage",
             enabled=True,
-            created_at=now
-        )
-        app_state.scheduler.current_schedule = schedule
-        app_state.scheduler.is_charging = True
-        app_state.scheduler.charge_started_at = now
-
-        # Start SOC monitoring - will auto-stop when target reached
-        app_state.scheduler.start_soc_monitoring(schedule)
-
-        logger.info(f"✅ AC charging enabled: target={request.target_soc}%, time={start_time}-{end_time}")
-        logger.info(f"   SOC monitoring active - will stop at {request.target_soc}%")
+            target_soc=request.target_soc,
+            start_time="now",
+            client=OLDER_APP,
+        ))
 
         return EnableChargingResponse(
             success=True,
             message=f"Charging enabled to {request.target_soc}%",
             target_soc=request.target_soc,
-            current_soc=mqtt.current_soc,
+            current_soc=app_state.mqtt.current_soc,
             is_charging=True
         )
 
@@ -258,26 +225,12 @@ async def disable_charging() -> DisableChargingResponse:
 
     try:
         logger.info("Disabling AC charging")
-
-        # Publish ACCharge=0 to dongle
-        if not app_state.mqtt.publish_ac_charge_disable():
-            raise Exception("Failed to disable AC charging")
-
-        # Update scheduler state
-        app_state.scheduler.is_charging = False
-        app_state.scheduler.charge_started_at = None
-
-        # Cancel any scheduled charge
-        app_state.scheduler.cancel_schedule()
-        app_state.clear_schedule()
-
-        stopped_at = datetime.now()
-        logger.info(f"✅ AC charging disabled at {stopped_at}")
+        app_state.scheduler.change_plan(ChargePlanChanges(enabled=False, client=OLDER_APP))
 
         return DisableChargingResponse(
             success=True,
             message="Charging disabled",
-            stopped_at=stopped_at
+            stopped_at=datetime.now()
         )
 
     except Exception as e:
@@ -347,3 +300,30 @@ async def get_inverter_status():
         return {"error": "MQTT not connected", "data_available": False}
 
     return app_state.mqtt.get_inverter_status()
+
+
+# =============================================================================
+# The shared plan: what every device reads and changes
+# =============================================================================
+
+@router.get("/charging/state", response_model=ChargingState)
+async def get_charging_state() -> ChargingState:
+    """The AC charging settings and what is happening now.
+
+    Every device shows this, so they agree with each other.
+    """
+    from ..main import app_state
+
+    return app_state.scheduler.state()
+
+
+@router.patch("/charging/state", response_model=ChargingState)
+async def change_charging_state(changes: ChargePlanChanges) -> ChargingState:
+    """Change the AC charging settings.
+
+    Send only the fields being changed. The reply comes back at once with
+    the new state; work on the inverter follows and shows as `phase`.
+    """
+    from ..main import app_state
+
+    return app_state.scheduler.change_plan(changes)

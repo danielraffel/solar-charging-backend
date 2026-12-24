@@ -13,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 import yaml
 
-from .models import AppConfig, ScheduleData
+from .models import AppConfig, ScheduleData, ChargePlan
 from .mqtt import MQTTClient
 from .scheduler import ChargingScheduleManager
 from .api import health_router, charge_router, device_router
@@ -48,6 +48,48 @@ class AppState:
         self.evcc_monitor: Optional[EVCCMonitorService] = None
         self.data_dir = Path("data")
         self.schedule_file = self.data_dir / "schedule.json"
+        self.plan_file = self.data_dir / "charge_plan.json"
+
+    def save_plan(self, plan: ChargePlan):
+        """Save the shared charge plan. Written to a temporary file first, so
+        a crash part-way through cannot leave a half-written plan."""
+        self.data_dir.mkdir(exist_ok=True)
+        tmp = self.plan_file.with_suffix(".json.tmp")
+        with open(tmp, "w") as f:
+            json.dump(plan.model_dump(mode="json"), f, indent=2)
+        os.replace(tmp, self.plan_file)
+
+    def load_plan(self) -> ChargePlan:
+        """Load the charge plan, or build the first one.
+
+        Before there was a plan, a percentage schedule was kept in
+        schedule.json; that becomes the first plan. With neither, the plan
+        starts empty (revision 0) and the first app to look fills it in.
+        """
+        if self.plan_file.exists():
+            try:
+                with open(self.plan_file, "r") as f:
+                    return ChargePlan(**json.load(f))
+            except Exception as e:
+                logger.error(f"Failed to load charge plan, starting a new one: {e}")
+
+        old = self.load_schedule()
+        if old is not None:
+            start = old.start_time if len(old.start_time) == 5 else "00:00"
+            try:
+                plan = ChargePlan(
+                    enabled=old.enabled,
+                    charge_mode="percentage",
+                    target_soc=old.target_soc,
+                    start_time=start,
+                    repeat=old.mode,
+                    revision=1,
+                )
+                logger.info("Built the charge plan from the saved schedule")
+                return plan
+            except Exception as e:
+                logger.error(f"Saved schedule could not become a plan: {e}")
+        return ChargePlan()
 
     def save_schedule(self, schedule: ScheduleData):
         """Save schedule to disk."""
@@ -123,11 +165,12 @@ async def lifespan(app: FastAPI):
     )
     app_state.scheduler.start()
 
-    # Load and restore any saved schedule
-    saved_schedule = app_state.load_schedule()
-    if saved_schedule:
-        logger.info(f"Restoring saved schedule: {saved_schedule}")
-        app_state.scheduler.set_schedule(saved_schedule)
+    # Pick the shared charge plan up where it was left
+    app_state.scheduler.on_plan_changed = app_state.save_plan
+    plan = app_state.load_plan()
+    logger.info(f"Charge plan r{plan.revision}: enabled={plan.enabled}, mode={plan.charge_mode}, "
+                f"target={plan.target_soc}%, start={plan.start_time}, repeat={plan.repeat}")
+    app_state.scheduler.restore_plan(plan)
 
     # Initialize APNs service for push notifications
     app_state.apns = APNsService(app_state.config.apns)
